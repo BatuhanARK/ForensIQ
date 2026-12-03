@@ -47,6 +47,9 @@ for _akis in (sys.stdout, sys.stderr):
             pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+## Komut satirindan gelen yollarin dogrulayicilari (SonarQube CWE-22).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from olc_ortak import cikti_yolu, veri_koku  # noqa: E402
 
 ## Rapor kümeleri: gerçek kişi sayısına göre.
 KOVALAR = [(0, 0), (1, 1), (2, 2), (3, 5), (6, 10), (11, 1000)]
@@ -169,9 +172,13 @@ def main() -> int:
     ayr.add_argument("--json", default=None)
     arg = ayr.parse_args()
 
-    kok = Path(arg.klasor)
-    if not (kok / "val2017").is_dir():
-        print(f"HATA: {kok}/val2017 yok", file=sys.stderr)
+    # Komut satırından gelen yollar ölçümden ÖNCE doğrulanır: hatalı bir
+    # --json yüzünden saatler süren bir ölçüm sonunda kaybedilmesin.
+    try:
+        kok = veri_koku(arg.klasor, "val2017")
+        json_hedefi = cikti_yolu(arg.json) if arg.json else None
+    except ValueError as hata:
+        print(f"HATA: {hata}", file=sys.stderr)
         return 2
 
     print("US-5 kişi sayımı ölçümü — COCO val2017")
@@ -246,8 +253,8 @@ def main() -> int:
     sure = time.perf_counter() - basla
     print(f"\n  Süre: {sure:.0f} sn ({len(kayitlar) / sure:.2f} görsel/sn)")
 
-    if arg.json:
-        hedef = Path(arg.json)
+    if json_hedefi:
+        hedef = json_hedefi
         hedef.parent.mkdir(parents=True, exist_ok=True)
         hedef.write_text(json.dumps(
             {"gorunur": _ozet(kayitlar, "gorunur"),

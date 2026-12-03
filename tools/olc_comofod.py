@@ -38,6 +38,7 @@
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -52,6 +53,9 @@ for _akis in (sys.stdout, sys.stderr):
 
 _KOK = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_KOK))
+## Komut satirindan gelen yollarin dogrulayicilari (SonarQube CWE-22).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from olc_ortak import cikti_yolu, veri_koku  # noqa: E402
 
 ## Ölçülecek algoritmalar — üründeki sırayla.
 ALGORITMALAR = ("sift", "surf", "akaze", "orb")
@@ -261,7 +265,9 @@ def ozet_yaz(sonuc: dict) -> dict:
           f"{'ort. skor':>12}")
     tekil = {}
     for algo in (*ALGORITMALAR, "ela"):
-        gecerli = [k for k in kayitlar if k[algo] == k[algo]]   # NaN ele
+        # ELA, JPEG olmayan görsellerde NaN döner; bu kayıtlar elenir.
+        # (`x == x` deyimi yerine açık kontrol — SonarQube S1764)
+        gecerli = [k for k in kayitlar if math.isfinite(k[algo])]
         if not gecerli:
             print(f"  {algo.upper():<12}{'uygulanamaz':>46}")
             continue
@@ -308,17 +314,21 @@ def main() -> int:
                              help="Ham sonuçların yazılacağı JSON dosyası")
     arg = ayristirici.parse_args()
 
-    kok = Path(arg.klasor)
-    if not kok.is_dir():
-        print(f"HATA: klasör yok: {kok}", file=sys.stderr)
+    # Komut satırından gelen yollar ölçümden ÖNCE doğrulanır: hatalı bir
+    # --json yüzünden saatler süren bir ölçüm sonunda kaybedilmesin.
+    try:
+        kok = veri_koku(arg.klasor)
+        json_hedefi = cikti_yolu(arg.json) if arg.json else None
+    except ValueError as hata:
+        print(f"HATA: {hata}", file=sys.stderr)
         return 2
 
     print(f"CoMoFoD ölçümü — {kok}")
     sonuc = olcumu_calistir(kok, limit=arg.limit, son_islem=arg.son_islem)
     ozet = ozet_yaz(sonuc)
 
-    if arg.json:
-        hedef = Path(arg.json)
+    if json_hedefi:
+        hedef = json_hedefi
         hedef.parent.mkdir(parents=True, exist_ok=True)
         hedef.write_text(json.dumps({"ozet": ozet, **sonuc},
                                     ensure_ascii=False, indent=2),

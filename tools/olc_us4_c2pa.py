@@ -46,6 +46,9 @@ for _akis in (sys.stdout, sys.stderr):
             pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+## Komut satirindan gelen yollarin dogrulayicilari (SonarQube CWE-22).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from olc_ortak import cikti_yolu, veri_koku  # noqa: E402
 
 ## Hata vakası kodları (doğrulayıcı sınavı — bizden geçmesi beklenmez).
 HATA_KODLARI = ("E-sig-", "E-dat-", "E-uri-", "E-clm-", "-X", "-XC")
@@ -109,9 +112,13 @@ def main() -> int:
     ayr.add_argument("--json", default=None)
     arg = ayr.parse_args()
 
-    kok = Path(arg.klasor)
-    if not kok.is_dir():
-        print(f"HATA: klasör yok: {kok}", file=sys.stderr)
+    # Komut satırından gelen yollar ölçümden ÖNCE doğrulanır: hatalı bir
+    # --json yüzünden saatler süren bir ölçüm sonunda kaybedilmesin.
+    try:
+        kok = veri_koku(arg.klasor)
+        json_hedefi = cikti_yolu(arg.json) if arg.json else None
+    except ValueError as hata:
+        print(f"HATA: {hata}", file=sys.stderr)
         return 2
 
     gorseller = gorselleri_bul(kok)
@@ -238,8 +245,8 @@ def main() -> int:
             print(f"  {ad:<12}{d['bulundu']:>3}/{d['var']:<4} "
                   f"(%{100.0 * d['bulundu'] / d['var']:.0f})")
 
-    if arg.json:
-        hedef = Path(arg.json)
+    if json_hedefi:
+        hedef = json_hedefi
         hedef.parent.mkdir(parents=True, exist_ok=True)
         hedef.write_text(json.dumps(
             {"dosya_sayisi": len(kayitlar), "cokme": cokme,
