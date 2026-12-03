@@ -4,6 +4,9 @@
 pytest
 pytest-html
 
+# Kod kapsamı (coverage) ölçümü — ayarlar .coveragerc içinde
+pytest-cov
+
 # Markdown -> Word dönüştürücü (tools/md_to_docx.py)
 python-docx
 

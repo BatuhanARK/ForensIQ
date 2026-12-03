@@ -104,6 +104,42 @@ EDIT_MAX_ACTIONS = 4
 ## Model yüklenmemişken arayüze ve raporlara yazılan metin.
 MODEL_YUKLU_DEGIL = "yüklü değil"
 
+## Kopyala-yapıştır kararı eşiği — seçilen algoritmaların güven ortalaması.
+##
+## Güven skoru, geometrik doğrulamadan geçen eşleşme (iç-nokta) sayısından
+## türetilir; `COPY_MOVE_MIN_INLIERS` kadar iç-nokta tam olarak 50 puan eder.
+## Böylece "%50'nin üstü = sahte" kuralı sezgisel kalır.
+COPY_MOVE_THRESHOLD = 50.0
+
+## Karar sınırındaki geometrik iç-nokta sayısı.
+##
+## CoMoFoD'da (200 sahte + 200 özgün) ve kendi test setimizde (28 görsel)
+## **birlikte** kalibre edildi, 25.11.2026.
+##
+## | eşik | CoMoFoD doğruluk | duyarlılık | özgüllük | kendi setimizde yanlış pozitif |
+## |------|------------------|------------|----------|-------------------------------|
+## | 4,5  | %77,0 (en yüksek)| %89,0      | %65,0    | **7** (selfie, kalabalık, ekran görüntüleri) |
+## | 7    | %72,5            | %71,5      | %73,5    | 3 |
+## | 12   | %67,8            | %60,0      | %75,5    | 1 |
+## | **14** | **%68,0**      | %55,0      | **%81,0**| **0** |
+## | 20   | %63,5            | %39,5      | %87,5    | 0 (ama düzenlenmiş görselin biri kaçıyor) |
+##
+## 14 seçildi: CoMoFoD'da en yüksek doğruluk 4,5'te ama o eşikte sıradan
+## fotoğraflar (selfie, kalabalık sahne, oyun ekran görüntüsü) "sahte"
+## işaretleniyordu. CoMoFoD **yapı gereği yarı yarıya** sahte/özgün içerir;
+## gerçek kullanımda görsellerin ezici çoğunluğu sahte değildir, bu yüzden
+## özgüllük dengeli doğruluktan daha önemlidir.
+##
+## 14'te kendi setimizdeki 26 düzenlenmemiş görselin **hiçbiri** yanlış
+## işaretlenmiyor ve gerçekten düzenlenmiş **2/2** görsel yakalanıyor —
+## yani eski davranış korunuyor, üstelik ölçülen doğruluk
+## **%58,8 → %68,0**.
+COPY_MOVE_MIN_INLIERS = 14.0
+
+## RANSAC yeniden-izdüşüm toleransı (piksel) ve en az eşleşme sayısı.
+RANSAC_REPROJ_THRESHOLD = 4.0
+RANSAC_MIN_PAIRS = 6
+
 ## Metadata artışının çıkabileceği en yüksek skor.
 METADATA_BOOST_CAP = 95.0
 
@@ -268,17 +304,39 @@ class ForensicsEngine:
 
         # --- ELA ---
         ela_result, ela_b64 = self._run_ela(img_bytes)
-        ela_heatmap = ela_result["heatmap"]
-        if ela_heatmap is not None:
-            heatmap += ela_heatmap * 0.5
+        # ELA ısı haritasına da katılmaz: kayıpsız biçimde doygun gürültü
+        # üretiyordu, JPEG'de ise copy-move ile ilgisiz.
+        ela_heatmap = ela_result.get("heatmap")
 
-        # --- Aggregate tampering confidence ---
-        scores = [v["confidence"] for v in algo_results.values()]
-        ela_conf = ela_result["confidence"]
-        scores.append(ela_conf)
+        # --- Kopyala-yapıştır kararı ---
+        #
+        # ELA bu karara **katılmaz**. Gerekçe ölçümle saptandı
+        # (CoMoFoD, 400 görsel, 25.11.2026):
+        #   - ELA'nın sahte ve özgün görsellerdeki ortalaması birebir aynı:
+        #     99,7 / 99,7 — Cohen d = -0,00, yani sıfır ayırt edicilik.
+        #   - Yalnızca JPEG'lerde bakıldığında da aynı: q90'da Cohen d = -0,01,
+        #     en iyi eşikte doğruluk %52,5 (rastgele %50).
+        # Teorik sebebi açık: kopyala-yapıştır **aynı görselden** kopyalar,
+        # kopyalanan bölgenin sıkıştırma geçmişi gerisiyle aynıdır. ELA
+        # farklı kaynaktan yapıştırmayı (splicing) yakalar, copy-move'u değil.
+        #
+        # ELA hesaplanmaya ve arayüzde gösterilmeye devam eder; yalnızca
+        # **oy kullanmaz**.
+        # Karar **ham iç-nokta sayılarının ortalamasından** verilir; güven
+        # yüzdesi bunun tek-yönlü bir dönüşümüdür. Böylece ekranda görünen
+        # yüzde ile karar asla çelişmez.
+        #
+        # Kırpma (0-100 sınırı) ortalamadan SONRA uygulanır. Önce her
+        # algoritmanın skoru ayrı kırpılıyordu; bu, güçlü bulgu üreten bir
+        # algoritmanın zayıf olanı dengelemesini engelliyordu ve ölçümde
+        # %77,0 yerine %74,0 veriyordu.
+        ic_noktalar = [v.get("inlier_count", 0) for v in algo_results.values()]
+        ela_conf = ela_result.get("confidence")
 
-        aggregate_confidence = float(np.mean(scores)) if scores else 0.0
-        tampered = aggregate_confidence > 35.0
+        ortalama_ic_nokta = float(np.mean(ic_noktalar)) if ic_noktalar else 0.0
+        aggregate_confidence = min(
+            100.0, ortalama_ic_nokta / COPY_MOVE_MIN_INLIERS * COPY_MOVE_THRESHOLD)
+        tampered = aggregate_confidence > COPY_MOVE_THRESHOLD
 
         # --- Ekran görüntüsü tespiti ---
         # Ekran görüntüleri (screenshot, UI, diagram) istatistiksel olarak
@@ -406,7 +464,9 @@ class ForensicsEngine:
             "ai_signal_detail": ai_result["signal_detail"],
             "ai_verdict_label": ai_result["verdict_label"],
             "algorithm_results": algo_results,
-            "ela_confidence": round(ela_conf, 2),
+            "ela_confidence": (round(ela_conf, 2) if ela_conf is not None else None),
+            "ela_applicable": bool(ela_result.get("applicable", False)),
+            "ela_reason": ela_result.get("reason", ""),
             "heatmap_b64": heatmap_b64,
             "annotated_b64": annotated_b64,
             "ela_b64": ela_b64,
@@ -985,15 +1045,16 @@ class ForensicsEngine:
 
             good_matches, regions = self._filter_matches(matches, kps, ratio)
 
-            kp_count    = len(kps)
-            match_count = len(good_matches)
-            confidence  = min(100.0, (match_count / max(kp_count, 1)) * 400)
+            # Geometrik doğrulama: dağınık doku eşleşmelerini eler.
+            ic_nokta   = self._geometric_inliers(regions)
+            confidence = min(100.0, ic_nokta / COPY_MOVE_MIN_INLIERS * 50.0)
 
             return {
                 "algorithm":      algo_id.upper(),
                 "confidence":     round(confidence, 2),
-                "keypoint_count": kp_count,
-                "match_count":    match_count,
+                "keypoint_count": len(kps),
+                "match_count":    len(good_matches),
+                "inlier_count":   ic_nokta,
                 "regions":        regions,
                 "status":         "ok",
             }
@@ -1001,6 +1062,40 @@ class ForensicsEngine:
         except Exception as e:
             logger.warning("%s failed: %s", algo_id, e)
             return self._empty_result(algo_id, str(e))
+
+    def _geometric_inliers(self, regions: list) -> int:
+        """
+        @brief Eşleşen nokta çiftlerini **geometrik olarak doğrular**.
+
+        @param regions `_filter_matches()` tarafından üretilen bölge listesi.
+        @return        Tek bir afin dönüşümle açıklanabilen eşleşme sayısı.
+
+        @details
+        Kopyala-yapıştırda kopyalanan bölgenin **tamamı aynı dönüşümle**
+        (öteleme + döndürme + ölçekleme) taşınır; dolayısıyla eşleşmelerin
+        büyük bölümü tek bir dönüşümü paylaşır. Doğal dokuların (tuğla,
+        yaprak, pencere) ürettiği eşleşmeler ise dağınıktır ve ortak bir
+        dönüşüme oturmaz.
+
+        Önceki sürüm yalnızca **eşleşme sayısını** sayıyordu; bu yüzden
+        tekrarlı dokulu özgün fotoğraflar sahte sanılıyordu.
+
+        **Ölçüm** (CoMoFoD, 400 görsel, 2-kat çapraz doğrulama, 25.11.2026):
+        ham eşleşme sayısı %66,5 — geometrik doğrulama **%76,0**.
+        """
+        if len(regions) < RANSAC_MIN_PAIRS:
+            return 0
+        kaynak = np.float32([[r["x1"], r["y1"]] for r in regions]).reshape(-1, 1, 2)
+        hedef  = np.float32([[r["x2"], r["y2"]] for r in regions]).reshape(-1, 1, 2)
+        try:
+            _, maske = cv2.estimateAffinePartial2D(
+                kaynak, hedef, method=cv2.RANSAC,
+                ransacReprojThreshold=RANSAC_REPROJ_THRESHOLD,
+                maxIters=2000, confidence=0.99)
+        except cv2.error as exc:
+            logger.debug("RANSAC başarısız: %s", exc)
+            return 0
+        return int(maske.sum()) if maske is not None else 0
 
     def _filter_matches(self, matches: list, kps: list,
                         ratio: float) -> tuple:
@@ -1082,10 +1177,36 @@ class ForensicsEngine:
         @return          Tuple of (result_dict, base64_ELA_image_string).
         """
         try:
-            pil = Image.open(BytesIO(img_bytes)).convert("RGB")
+            # --- Biçim gerçekten JPEG mi? ---
+            #
+            # `_estimate_jpeg_quality` ham baytlarda 0xFFDB (niceleme tablosu)
+            # dizisini arar. PNG'nin sıkıştırılmış verisinde bu iki bayt
+            # **rastgele** yan yana gelebilir; o zaman PNG yanlışlıkla JPEG
+            # sanılır. Bu yüzden önce biçim başlıktan okunur.
+            with Image.open(BytesIO(img_bytes)) as _sonda:
+                bicim = (_sonda.format or "").upper()
 
             # --- Orijinal JPEG kalitesini tahmin et ---
-            orig_quality = self._estimate_jpeg_quality(img_bytes)
+            orig_quality = (self._estimate_jpeg_quality(img_bytes)
+                            if bicim in ("JPEG", "JPG", "MPO") else None)
+
+            # ELA **yalnizca JPEG icin anlamlidir**: yeniden sikistirma
+            # hatasini olcer. PNG / BMP / TIFF / GIF kayipsizdir, hic JPEG
+            # gormemistir; q90'da yeniden sikistirinca fark her yerde buyuk
+            # cikar ve skor tavana yapisir.
+            #
+            # OLCULDU (CoMoFoD, 25.11.2026): ayni gorsellerin PNG surumunde
+            # ELA ortalamasi 99,7 (37/40 tam 100), JPEG q90 surumunde 43,3.
+            # Bu, sahte/ozgun ayrimi degil, bicim ayrimiydi.
+            if orig_quality is None:
+                return (
+                    {"confidence": None, "applicable": False, "heatmap": None,
+                     "reason": f"ELA yalnızca JPEG için anlamlıdır; "
+                               f"bu dosya {bicim or 'bilinmeyen'} biçiminde."},
+                    ""
+                )
+
+            pil = Image.open(BytesIO(img_bytes)).convert("RGB")
 
             # Adaptif karşılaştırma kalitesi:
             # Yüksek kaliteli orijinal (telefon selfie ~95-99) → çok yakın kalitede karşılaştır
@@ -1132,13 +1253,15 @@ class ForensicsEngine:
             logger.debug(f"ELA: orig_q={orig_quality} cmp_q={compare_quality} conf={confidence:.1f}")
 
             return (
-                {"confidence": round(confidence, 2), "heatmap": hm},
+                {"confidence": round(confidence, 2), "applicable": True,
+                 "heatmap": hm, "reason": ""},
                 ela_b64
             )
 
         except Exception as e:
             logger.warning(f"ELA failed: {e}")
-            return ({"confidence": 0.0, "heatmap": None}, "")
+            return ({"confidence": None, "applicable": False,
+                     "heatmap": None, "reason": f"ELA çalıştırılamadı: {e}"}, "")
 
     @staticmethod
     def _jpeg_quality_from_avg(avg_q: float) -> int:
@@ -1762,6 +1885,7 @@ class ForensicsEngine:
             "confidence": 0.0,
             "keypoint_count": 0,
             "match_count": 0,
+            "inlier_count": 0,
             "regions": [],
             "status": f"error: {reason}"
         }

@@ -1,0 +1,28 @@
+# ===========================================================================
+# ForensIQ — kod kapsamı (coverage) ayarları
+#
+# Ölçüm YALNIZCA ürün kodunu kapsar. Test dosyalarının kendisi %100
+# göründüğü için toplam oranı yapay olarak yükseltiyordu; `tools/` ise
+# teslim aracı, uygulamanın parçası değil.
+#
+# Çalıştırma:
+#   .venv\Scripts\python.exe -m pytest tests\ --cov --cov-report=term-missing
+#   .venv\Scripts\python.exe -m pytest tests\ --cov --cov-report=html
+# ===========================================================================
+[run]
+source = .
+omit =
+    tests/*
+    tools/*
+    .venv/*
+    */site-packages/*
+
+[report]
+# Çalıştırılması mümkün olmayan satırlar orana dâhil edilmez.
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
+    raise NotImplementedError
+    if TYPE_CHECKING:
+show_missing = True
+precision = 1

@@ -29,6 +29,13 @@ __pycache__/
 # --- Log ------------------------------------------------------------------
 *.log
 
+# --- Kapsam (coverage) ciktilari ------------------------------------------
+# Olcum her kosuda yeniden uretilir; ayarlar (.coveragerc) depoda kalir.
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
 # --- Görseller ------------------------------------------------------------
 # Test seti ve üretilen fixture'lar depoya girmez.
 *.jpg

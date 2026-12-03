@@ -209,6 +209,10 @@ aside {
 }
 /* Ekran okuyucular için görünür, gözle görünmeyen etiket.
    WCAG 2.1 A: her form alanının erişilebilir bir adı olmalıdır. */
+.ela-note {
+  font-size: var(--fs-sm); color: var(--muted);
+  margin-top: var(--space-2); line-height: 1.5;
+}
 .gorsel-gizli {
   position: absolute; width: 1px; height: 1px; overflow: hidden;
   clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
@@ -1275,6 +1279,7 @@ aside {
         </div>
         <div class="tab-content" id="tab-ela">
           <img class="result-img" id="img-ela" alt="ela" />
+          <p class="ela-note" id="ela-note"></p>
         </div>
         <div class="tab-content" id="tab-original">
           <img class="result-img" id="img-original" alt="original" />
@@ -1490,7 +1495,9 @@ function displayResults(data) {
 
   const subSatirlar = [
     `Piksel analizi: %${data.confidence.toFixed(1)}`,
-    `ELA: %${(data.ela_confidence || 0).toFixed(1)}`,
+    data.ela_applicable
+      ? `ELA: %${(data.ela_confidence ?? 0).toFixed(1)} (bilgi amaçlı — karara katılmaz)`
+      : "ELA: uygulanamaz (yalnızca JPEG için anlamlı)",
     `Görüntü: ${data.image_size?.width}×${data.image_size?.height}`,
   ];
   document.getElementById("verdict-sub").innerHTML =
@@ -1606,7 +1613,21 @@ function displayResults(data) {
   // Images
   if (data.annotated_b64) document.getElementById("img-annotated").src = `data:image/png;base64,${data.annotated_b64}`;
   if (data.heatmap_b64)   document.getElementById("img-heatmap").src   = `data:image/png;base64,${data.heatmap_b64}`;
-  if (data.ela_b64)       document.getElementById("img-ela").src       = `data:image/png;base64,${data.ela_b64}`;
+  const elaImg = document.getElementById("img-ela");
+  const elaNot = document.getElementById("ela-note");
+  if (data.ela_applicable && data.ela_b64) {
+    elaImg.src = `data:image/png;base64,${data.ela_b64}`;
+    elaImg.style.display = "";
+    elaNot.textContent =
+      "ELA, yeniden sıkıştırma hatasını gösterir. Kopyala-yapıştır kararına " +
+      "KATILMAZ: ölçümde (CoMoFoD, 400 görsel) sahte ve özgün görsellerde " +
+      "aynı değeri verdiği görüldü.";
+  } else {
+    elaImg.removeAttribute("src");
+    elaImg.style.display = "none";
+    elaNot.textContent = data.ela_reason ||
+      "ELA yalnızca JPEG için anlamlıdır; kayıpsız biçimlerde uygulanamaz.";
+  }
 
   switchTab("annotated");
   // GIF notification

@@ -32,6 +32,18 @@ logger = logging.getLogger(__name__)
 # Imza sozlukleri
 # ---------------------------------------------------------------------------
 
+## Kelime siniri sarmallari: kisa ve yaygin urun adlarinin BASKA kelimelerin
+## icinde eslesmesini onler. M-5 olcumunde (C2PA resmi test dosyalari)
+## yakalanan gercek yanlis pozitifler:
+##   "imagen" -> aux:ImageNumber (Camera Raw'in standart alani; Lightroom'dan
+##               cikan gercek bir fotoyu "%97 AI uretimi" yapiyordu)
+##   "kling"  -> "sparkling", "twinkling"
+##   "aurora" -> "Aurora Borealis", "Aurora HDR" (retus yazilimi)
+##   "aigc"   -> UUID'lerin icinde rastgele
+## _match_patterns metni kucuk harfe cevirdigi icin sinif yalnizca [a-z].
+_SOL = r"(?<![a-z])"
+_SAG = r"(?![a-z])"
+
 ## AI uretici imzalari: regex -> insan okunur urun adi
 AI_GENERATOR_PATTERNS = [
     (r"midjourney", "Midjourney"),
@@ -48,14 +60,17 @@ AI_GENERATOR_PATTERNS = [
     (r"black[\s_\-]?forest[\s_\-]?labs|flux\.?1|flux[\s_\-]?dev|flux[\s_\-]?pro",
      "FLUX (Black Forest Labs)"),
     (r"ideogram", "Ideogram"),
-    (r"imagen|nano[\s_\-]?banana|google[\s_\-]?ai|gemini",
+    (rf"{_SOL}imagen{_SAG}|nano[\s_\-]?banana|google[\s_\-]?ai|{_SOL}gemini{_SAG}",
      "Google Imagen / Gemini"),
-    (r"grok|xai[\s_\-]?image|aurora", "xAI Grok"),
+    (rf"{_SOL}grok{_SAG}|xai[\s_\-]?image|xai[\s_\-]?aurora|aurora[\s_\-]?\(?xai",
+     "xAI Grok"),
     (r"bing[\s_\-]?image[\s_\-]?creator|designer\.microsoft",
      "Bing Image Creator"),
-    (r"runway|pika[\s_\-]?labs|luma[\s_\-]?ai|kling|hunyuan|seedream|qwen[\s_\-]?image",
+    (rf"{_SOL}runway(?:ml)?{_SAG}|pika[\s_\-]?labs|luma[\s_\-]?ai|{_SOL}kling{_SAG}"
+     rf"|hunyuan|seedream|qwen[\s_\-]?image",
      "Uretici video/goruntu modeli"),
-    (r"generative[\s_\-]?ai|gen[\s_\-]?ai|ai[\s_\-]?generated|aigc|synthetic[\s_\-]?media",
+    (rf"generative[\s_\-]?ai|{_SOL}gen[\s_\-]?ai{_SAG}|ai[\s_\-]?generated"
+     rf"|(?<![a-z0-9])aigc(?![a-z0-9])|synthetic[\s_\-]?media",
      "Genel AI uretim etiketi"),
 ]
 
@@ -540,6 +555,43 @@ class MetadataInspector:
                 })
 
     @staticmethod
+    def _cbor_metin(text: str, konum: int, en_fazla: int = 60):
+        """
+        @brief `konum`daki CBOR metin dizesini (major type 3) cozer.
+
+        @param text     latin-1 ile cozulmus manifest baytlari.
+        @param konum    Metin dizesinin basladigi indeks (uzunluk bayti).
+        @param en_fazla Kabul edilen en uzun deger.
+        @return Cozulen metin; gecerli bir dize yoksa None.
+
+        @details CBOR'da metin uzunlugu uc bicimde kodlanir:
+                 - `0x60 + n` (n <= 23) : uzunluk bastaki bayta gomulu
+                 - `0x78`               : uzunluk sonraki 1 baytta
+                 - `0x79`               : uzunluk sonraki 2 baytta (big-endian)
+                 Eski kod yalnizca ilk bicimi taniyordu; bu yuzden
+                 "Truepic Lens SDK libc2pa C++ Library" (36 karakter, `0x78`
+                 ile kodlu) gibi uzun adlar okunamiyordu.
+        """
+        if konum >= len(text):
+            return None
+        bas = ord(text[konum])
+        if 0x60 <= bas <= 0x77:
+            uzunluk, veri = bas - 0x60, konum + 1
+        elif bas == 0x78 and konum + 1 < len(text):
+            uzunluk, veri = ord(text[konum + 1]), konum + 2
+        elif bas == 0x79 and konum + 2 < len(text):
+            uzunluk = (ord(text[konum + 1]) << 8) | ord(text[konum + 2])
+            veri = konum + 3
+        else:
+            return None
+        if not 2 <= uzunluk <= en_fazla:
+            return None
+        deger = text[veri:veri + uzunluk]
+        if len(deger) != uzunluk or not all(32 <= ord(c) < 127 for c in deger):
+            return None
+        return deger
+
+    @staticmethod
     def _collect_c2pa_actions(img_bytes: bytes, report: dict) -> None:
         """
         @brief C2PA manifestindeki eylemleri ve kullanilan yazilimi cikarir.
@@ -569,34 +621,50 @@ class MetadataInspector:
                     eylemler.append(ad)
             report["c2pa"]["actions"] = eylemler[:6]
 
-            # softwareAgent ve claim_generator degerleri
-            # Kullanilan yazilimi cikar. Iki kaynak var:
-            #   1. claim_generator_info CBOR haritasi: "dname" + uzunluk bayti + ad
-            #      (CBOR'da 0x60+n kisa metin demektir, uzunluk bayttan okunur)
-            #   2. actions icindeki softwareAgent degeri
-            # Manifest ic etiketlerini ("jumbf manifest", "c2pa.*") disarida birakiyoruz.
-            COP = ("jumbf", "manifest", "dname", "version", "c2pa", "urn:")
+            # Kullanilan yazilimi cikar. Uc kaynak, guvenilirlik sirasiyla:
+            #   1. claim_generator       : manifesti ureten yazilimin beyani
+            #   2. claim_generator_info  -> "dname" (C2PA 1.3+ yapilandirilmis hali)
+            #   3. actions -> softwareAgent
+            #
+            # DIKKAT: "dname" anahtari manifestte BIRDEN COK yerde gecer. Eylem
+            # parametrelerinde de "dname" vardir ve orada deger bir yazilim adi
+            # degil, filtre adidir ("gradient", "brightnesscontrast"). Eski kod
+            # tum "dname"leri tarayip bu filtre adlarini "kullanilan yazilim"
+            # olarak gosteriyordu (M-5 olcumu: 20 dosyada yanlis alan). Bu
+            # yuzden "dname" yalnizca claim_generator_info'yu TAKIP ettiginde
+            # okunur.
+            COP = ("jumbf", "manifest", "dname", "urn:")
 
             def temiz_mi(deger: str) -> bool:
                 dusuk = deger.lower()
-                if len(deger) < 4 or len(deger) > 40:
+                if len(deger) < 4 or len(deger) > 60:
                     return False
                 return not any(c in dusuk for c in COP)
 
             yazilimlar = []
 
-            for m in _re.finditer(r"dname(.)", text):
-                uzunluk = ord(m.group(1)) - 0x60
-                if 2 <= uzunluk <= 30:
-                    ad = _clean(text[m.end():m.end() + uzunluk], 40)
-                    if temiz_mi(ad) and ad not in yazilimlar:
-                        yazilimlar.append(ad)
+            def ekle(ad) -> None:
+                """@brief Gecerliyse yazilim listesine tekrarsiz ekler."""
+                if not ad:
+                    return
+                ad = _clean(ad, 60).strip(" .-_")
+                if temiz_mi(ad) and ad not in yazilimlar:
+                    yazilimlar.append(ad)
+
+            for m in _re.finditer(r"claim_generator(?!_info)", text):
+                ekle(MetadataInspector._cbor_metin(text, m.end()))
+
+            for m in _re.finditer(r"claim_generator_info", text):
+                # CBOR dizi/harita basliklari araya girer; kisa bir pencerede ara
+                pencere = text[m.end():m.end() + 80]
+                yerel = pencere.find("dname")
+                if yerel >= 0:
+                    ekle(MetadataInspector._cbor_metin(
+                        text, m.end() + yerel + len("dname")))
 
             for m in _re.finditer(r"softwareAgent.(.{3,40}?)(?:qdigital|odigital|[^ -~])",
                                   text):
-                ad = _clean(m.group(1), 40).split("/")[0].strip(" .-_")
-                if temiz_mi(ad) and ad not in yazilimlar:
-                    yazilimlar.append(ad)
+                ekle(_clean(m.group(1), 60).split("/")[0])
 
             report["c2pa"]["software"] = yazilimlar[:4]
 
